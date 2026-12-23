@@ -118,9 +118,15 @@ export class WikidotScraper {
             pageContentElem.find("a").each((_, el) => {
                 const href = $(el).attr("href");
                 if (href && !href.startsWith("http") && !href.startsWith("#") && !href.startsWith("javascript:")) {
-                    const cleanHref = href.replace(/^\/+/, "");
-                    // Point to app internal reader route
+                    const cleanHref = href.replace(/^\/+/, "").split(/[?#]/)[0];
+                    // Point to app internal reader route with explicit data-scp marker
                     $(el).attr("href", `#/read/${cleanHref}`);
+                    if (cleanHref) {
+                        $(el).attr("data-scp", cleanHref.toLowerCase());
+                    }
+                } else if (href && /^https?:\/\//i.test(href)) {
+                    $(el).attr("target", "_blank");
+                    $(el).attr("rel", "noopener noreferrer");
                 }
             });
 

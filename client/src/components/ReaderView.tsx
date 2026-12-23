@@ -223,10 +223,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ slug, onBack, onSelectDo
           return Math.max(rawHeight + 16, 400);
         });
       } else if (e.data && e.data.type === "SCP_NAVIGATE" && typeof e.data.slug === "string") {
+        const cleanTarget = e.data.slug
+          .replace(/^#\/read\//i, "")
+          .replace(/^\/+|\/+$/g, "")
+          .split(/[?#]/)[0]
+          .trim()
+          .toLowerCase();
+        if (!cleanTarget) return;
         if (onSelectDoc) {
-          onSelectDoc(e.data.slug);
+          onSelectDoc(cleanTarget);
         } else {
-          window.location.hash = `#/read/${e.data.slug}`;
+          window.location.hash = `#/read/${cleanTarget}`;
         }
       }
     };
@@ -267,6 +274,42 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ slug, onBack, onSelectDo
     return "bg-neutral-500/10 text-neutral-600 dark:text-neutral-300 border-neutral-500/20";
   };
 
+  // Extract native Wikidot prev/next navigation links into React UI
+  const wikiwalkNav = useMemo(() => {
+    if (!doc?.html_content) return { prev: null as { slug: string; label: string } | null, next: null as { slug: string; label: string } | null };
+    try {
+      const parser = new DOMParser();
+      const parsed = parser.parseFromString(doc.html_content, "text/html");
+      const nav = parsed.querySelector(".footer-wikiwalk-nav");
+      if (!nav) return { prev: null, next: null };
+
+      const links = Array.from(nav.querySelectorAll("a"));
+      const extractLink = (el: HTMLAnchorElement | undefined) => {
+        if (!el) return null;
+        const href = (el.getAttribute("href") || "").trim();
+        const label = (el.textContent || "").trim();
+        const rawSlug = href
+          .replace(/^#\/read\//i, "")
+          .replace(/^https?:\/\/(?:scp-wiki(?:-cn)?\.wikidot\.com)\//i, "")
+          .replace(/^\/+|\/+$/g, "")
+          .split(/[?#]/)[0]
+          .trim()
+          .toLowerCase();
+        if (!rawSlug || rawSlug.startsWith("http") || !label) return null;
+        return { slug: rawSlug, label };
+      };
+
+      const prev = extractLink(links[0]);
+      const next = links.length >= 2 ? extractLink(links[links.length - 1]) : null;
+      return {
+        prev: prev && prev.slug !== slug.toLowerCase() ? prev : null,
+        next: next && next.slug !== slug.toLowerCase() && (!prev || next.slug !== prev.slug) ? next : null
+      };
+    } catch {
+      return { prev: null, next: null };
+    }
+  }, [doc, slug]);
+
   // Generate standalone HTML in memory for offline srcDoc embedding
   const standaloneHtml = useMemo(() => {
     if (!doc) return "";
@@ -296,6 +339,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ slug, onBack, onSelectDo
       #page-content { padding: 8px 0; overflow-x: hidden; height: auto !important; }
       img { max-width: 100% !important; height: auto !important; }
       .collapsible-block-unfolded { transition: all 0.2s ease-in-out; }
+      .footer-wikiwalk-nav { display: none !important; }
       .scp-relation-link {
           color: #0071e3 !important;
           font-weight: 600 !important;
@@ -409,16 +453,58 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ slug, onBack, onSelectDo
             console.warn('Linkify error:', e);
         }
 
+        // Unified link interceptor: prevent iframe SPA nesting & keep external links out of iframe
         document.addEventListener('click', function(e) {
-            var link = e.target.closest('a[data-scp], a.scp-relation-link');
-            if (link) {
-                e.preventDefault();
-                var target = link.getAttribute('data-scp');
-                if (target) {
-                    window.parent.postMessage({ type: 'SCP_NAVIGATE', slug: target }, '*');
-                }
+            var link = e.target.closest('a');
+            if (!link) return;
+
+            // Keep Wikidot collapsible toggles handled by their own listeners
+            if (link.classList.contains('collapsible-block-link')) {
+                return;
             }
-        });
+
+            var dataScp = link.getAttribute('data-scp');
+            if (dataScp) {
+                e.preventDefault();
+                window.parent.postMessage({ type: 'SCP_NAVIGATE', slug: dataScp }, '*');
+                return;
+            }
+
+            var href = (link.getAttribute('href') || '').trim();
+            if (!href) return;
+
+            // Internal app routes rewritten by scraper: #/read/scp-xxx
+            var readMatch = href.match(/^#\\/read\\/([^?#]+)/i);
+            if (readMatch && readMatch[1]) {
+                e.preventDefault();
+                window.parent.postMessage({ type: 'SCP_NAVIGATE', slug: readMatch[1] }, '*');
+                return;
+            }
+
+            // Absolute SCP wiki article links (only redirect simple entry slugs)
+            var wikiMatch = href.match(/^https?:\\/\\/(?:scp-wiki(?:-cn)?\\.wikidot\\.com)\\/(scp-[a-z0-9-]+)$/i);
+            if (wikiMatch && wikiMatch[1]) {
+                e.preventDefault();
+                window.parent.postMessage({ type: 'SCP_NAVIGATE', slug: wikiMatch[1].toLowerCase() }, '*');
+                return;
+            }
+
+            // Relative internal page paths (e.g. /scp-026)
+            if (href.startsWith('/') && !href.startsWith('//')) {
+                e.preventDefault();
+                var relSlug = href.replace(/^\\/+|\\/+$/g, '').split(/[?#]/)[0];
+                if (relSlug) {
+                    window.parent.postMessage({ type: 'SCP_NAVIGATE', slug: relSlug }, '*');
+                }
+                return;
+            }
+
+            // External links: force open in new tab/browser, never inside the reader iframe
+            if (/^https?:\\/\\//i.test(href) || href.startsWith('//')) {
+                link.setAttribute('target', '_blank');
+                link.setAttribute('rel', 'noopener noreferrer');
+            }
+        }, true);
 
         document.querySelectorAll('.collapsible-block').forEach(function(block) {
             var folded = block.querySelector('.collapsible-block-folded');
@@ -562,6 +648,47 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ slug, onBack, onSelectDo
               filter: readerTheme === "oled" || readerTheme === "dark" ? "none" : undefined
             }}
           />
+
+          {/* Apple-style Prev / Next Article Navigation Bar */}
+          {(wikiwalkNav.prev || wikiwalkNav.next) && (
+            <div className="mt-8 pt-6 border-t border-black/10 dark:border-white/10 flex items-center justify-between gap-3">
+              {wikiwalkNav.prev ? (
+                <button
+                  onClick={() => {
+                    if (onSelectDoc) onSelectDoc(wikiwalkNav.prev!.slug);
+                    else window.location.hash = `#/read/${wikiwalkNav.prev!.slug}`;
+                  }}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-neutral-100/90 dark:bg-neutral-800/80 hover:bg-apple-blue/10 hover:text-apple-blue border border-black/5 dark:border-white/10 text-sm font-medium text-neutral-700 dark:text-neutral-200 transition-all cursor-pointer group"
+                >
+                  <ChevronLeft className="w-4 h-4 group-hover:-translate-x-0.5 transition-transform shrink-0" />
+                  <div className="text-left">
+                    <div className="text-[10px] text-neutral-400 leading-none mb-0.5">上一篇</div>
+                    <div className="font-semibold leading-tight">{wikiwalkNav.prev.label}</div>
+                  </div>
+                </button>
+              ) : (
+                <div />
+              )}
+
+              {wikiwalkNav.next ? (
+                <button
+                  onClick={() => {
+                    if (onSelectDoc) onSelectDoc(wikiwalkNav.next!.slug);
+                    else window.location.hash = `#/read/${wikiwalkNav.next!.slug}`;
+                  }}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-neutral-100/90 dark:bg-neutral-800/80 hover:bg-apple-blue/10 hover:text-apple-blue border border-black/5 dark:border-white/10 text-sm font-medium text-neutral-700 dark:text-neutral-200 transition-all cursor-pointer group"
+                >
+                  <div className="text-right">
+                    <div className="text-[10px] text-neutral-400 leading-none mb-0.5">下一篇</div>
+                    <div className="font-semibold leading-tight">{wikiwalkNav.next.label}</div>
+                  </div>
+                  <ArrowRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                </button>
+              ) : (
+                <div />
+              )}
+            </div>
+          )}
 
           {/* Cross-Document Relation Knowledge Graph Card */}
           {relations && (relations.references.length > 0 || relations.referenced_by.length > 0) && (
